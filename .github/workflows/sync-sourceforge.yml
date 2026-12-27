@@ -1,0 +1,178 @@
+name: Sync SourceForge Upstream
+
+on:
+  schedule:
+    # Daily at 04:23 UTC (off the :00 minute to avoid Actions queue spikes)
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-sourceforge
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'sabrehagen/qt5ct'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Check SourceForge for new revisions
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RSS_URL="https://sourceforge.net/p/qt5ct/code/feed"
+          has_upstream="false"
+          last_rev=""
+
+          if git fetch --quiet origin upstream-sourceforge:refs/remotes/origin/upstream-sourceforge 2>/dev/null; then
+            has_upstream="true"
+            last_rev="$(git log -1 --format=%B refs/remotes/origin/upstream-sourceforge | sed -n 's/^SourceForge-Revision: //p' | tail -n 1 | tr -d '[:space:]')"
+          fi
+
+          rss_max_rev="$(curl -fsSL --retry 3 --max-time 15 "$RSS_URL" \
+            | grep -oE '/p/qt5ct/code/[0-9]+/' \
+            | grep -oE '[0-9]+' \
+            | sort -n \
+            | tail -n 1 || true)"
+
+          echo "has_upstream=$has_upstream" >> "$GITHUB_OUTPUT"
+          echo "last_rev=$last_rev" >> "$GITHUB_OUTPUT"
+          echo "rss_max_rev=$rss_max_rev" >> "$GITHUB_OUTPUT"
+
+          if [ "$has_upstream" = "true" ] && [[ "$last_rev" =~ ^[0-9]+$ ]] && [[ "$rss_max_rev" =~ ^[0-9]+$ ]] && [ "$rss_max_rev" -le "$last_rev" ]; then
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with SourceForge qt5ct (r${last_rev})."
+            {
+              echo "### SourceForge qt5ct Sync"
+              echo "- **Status:** Up to date"
+              echo "- **Synced revision:** \`r${last_rev}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Subversion
+        if: steps.check.outputs.needs_sync == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends subversion
+
+      - name: Sync SourceForge SVN trunk into master
+        if: steps.check.outputs.needs_sync == 'true'
+        shell: bash
+        env:
+          HAS_UPSTREAM: ${{ steps.check.outputs.has_upstream }}
+          LAST_REV: ${{ steps.check.outputs.last_rev }}
+        run: |
+          set -euo pipefail
+
+          SVN_URL="https://svn.code.sf.net/p/qt5ct/code/trunk/qt5ct"
+          BASE_REV="703"
+          EXPORT_DIR="$RUNNER_TEMP/qt5ct-export"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          trunk_rev="$(svn info --show-item last-changed-revision "$SVN_URL" | tr -d '[:space:]')"
+          echo "SourceForge trunk/qt5ct last-changed-revision: r${trunk_rev}"
+
+          export_revision() {
+            local rev="$1"
+            git rm -rf --ignore-unmatch . >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            rm -rf "$EXPORT_DIR"
+            svn export --force --quiet -r "$rev" "$SVN_URL" "$EXPORT_DIR"
+            cp -a "$EXPORT_DIR/." .
+            git add -A
+          }
+
+          bootstrapped="false"
+          last_rev="$LAST_REV"
+
+          if [ "$HAS_UPSTREAM" != "true" ]; then
+            echo "Bootstrapping upstream-sourceforge tracking branch at r${BASE_REV} (qt5ct 1.9)..."
+            git checkout --orphan upstream-sourceforge
+            export_revision "$BASE_REV"
+            git commit -m "sync: bootstrap SourceForge qt5ct r${BASE_REV} (1.9)" -m "SourceForge-Revision: ${BASE_REV}"
+
+            git checkout master
+            git merge --allow-unrelated-histories -s ours --no-edit upstream-sourceforge \
+              -m "chore: establish SourceForge qt5ct r${BASE_REV} merge base"
+
+            last_rev="$BASE_REV"
+            bootstrapped="true"
+          else
+            git checkout -B upstream-sourceforge refs/remotes/origin/upstream-sourceforge
+            git checkout master
+          fi
+
+          if [[ "$last_rev" =~ ^[0-9]+$ ]] && [ "$trunk_rev" -le "$last_rev" ]; then
+            if [ "$bootstrapped" = "true" ]; then
+              git push origin upstream-sourceforge master
+            fi
+            echo "No new commits on trunk/qt5ct since r${last_rev}."
+            {
+              echo "### SourceForge qt5ct Sync"
+              echo "- **Status:** Up to date"
+              echo "- **Synced revision:** \`r${last_rev}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          log_summary="$(svn log -r "$((last_rev + 1)):${trunk_rev}" "$SVN_URL" || true)"
+          echo "$log_summary"
+
+          git checkout upstream-sourceforge
+          export_revision "$trunk_rev"
+          if ! git diff --cached --quiet; then
+            git commit \
+              -m "sync: SourceForge qt5ct r${trunk_rev}" \
+              -m "${log_summary}" \
+              -m "SourceForge-Revision: ${trunk_rev}"
+          else
+            git commit --allow-empty \
+              -m "sync: SourceForge qt5ct r${trunk_rev}" \
+              -m "SourceForge-Revision: ${trunk_rev}"
+          fi
+
+          git checkout master
+          if git merge --no-edit upstream-sourceforge -m "Merge SourceForge qt5ct r${trunk_rev}"; then
+            git push origin upstream-sourceforge master
+            {
+              echo "### SourceForge qt5ct Sync"
+              echo "- **Status:** Synced"
+              echo "- **Previous revision:** \`r${last_rev}\`"
+              echo "- **New revision:** \`r${trunk_rev}\`"
+              echo ""
+              echo '```'
+              echo "$log_summary"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            conflicts="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort
+            git push origin upstream-sourceforge
+            {
+              echo "### SourceForge qt5ct Sync — Conflict"
+              echo "- **Updated \`upstream-sourceforge\` to:** \`r${trunk_rev}\`"
+              echo "- **Left \`master\` untouched due to conflicts in:**"
+              echo '```'
+              echo "$conflicts"
+              echo '```'
+              echo "Run \`git fetch origin && git merge origin/upstream-sourceforge\` locally to resolve."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
